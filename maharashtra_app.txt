@@ -1,0 +1,317 @@
+
+import streamlit as st
+import pandas as pd
+import geopandas as gpd
+import folium
+import zipfile
+import tempfile
+import os
+from pathlib import Path
+from streamlit_folium import st_folium
+
+st.set_page_config(
+    page_title="Maharashtra Village Infrastructure Map",
+    page_icon="🗺️",
+    layout="wide"
+)
+
+st.title("Maharashtra Village Infrastructure Map")
+st.subheader("Village-wise Infrastructure Accessibility")
+
+CSV_FILE = "Maharashtra_Village_Infrastructure_Ranking.csv"
+ZIP_FILE = "MAHARASHTRA (1).zip"
+
+
+# -------------------------------
+# 1. Load CSV data
+# -------------------------------
+@st.cache_data
+def load_csv():
+    df = pd.read_csv(CSV_FILE)
+    df.columns = df.columns.str.strip()
+    return df
+
+
+# -------------------------------
+# 2. Load Maharashtra boundaries
+# -------------------------------
+@st.cache_data
+def load_boundary():
+    temp_dir = tempfile.mkdtemp()
+
+    with zipfile.ZipFile(ZIP_FILE, "r") as z:
+        z.extractall(temp_dir)
+
+    shp_files = list(Path(temp_dir).rglob("*.shp"))
+
+    if not shp_files:
+        raise ValueError("ZIP file मध्ये shapefile (.shp) सापडली नाही.")
+
+    gdf = gpd.read_file(shp_files[0])
+    gdf.columns = gdf.columns.str.strip()
+
+    return gdf
+
+
+# -------------------------------
+# 3. Clean village names
+# -------------------------------
+def clean_name(series):
+    return (
+        series.astype(str)
+        .str.strip()
+        .str.lower()
+        .str.replace(r"[^a-z0-9]", "", regex=True)
+    )
+
+
+try:
+    df = load_csv()
+    gdf = load_boundary()
+
+    # Check required columns
+    required_csv = [
+        "district_name",
+        "village_name",
+        "Infrastructure_Score",
+        "Rank"
+    ]
+
+    required_map = ["District", "Vill_name"]
+
+    missing_csv = [c for c in required_csv if c not in df.columns]
+    missing_map = [c for c in required_map if c not in gdf.columns]
+
+    if missing_csv:
+        st.error(f"CSV मध्ये columns missing आहेत: {missing_csv}")
+        st.write("Available CSV columns:", df.columns.tolist())
+        st.stop()
+
+    if missing_map:
+        st.error(f"Boundary मध्ये columns missing आहेत: {missing_map}")
+        st.write("Available boundary columns:", gdf.columns.tolist())
+        st.stop()
+
+    # -------------------------------
+    # 4. Prepare matching keys
+    # -------------------------------
+    df["district_key"] = clean_name(df["district_name"])
+    df["village_key"] = clean_name(df["village_name"])
+
+    gdf["district_key"] = clean_name(gdf["District"])
+    gdf["village_key"] = clean_name(gdf["Vill_name"])
+
+    # Convert score and rank to numeric
+    df["Infrastructure_Score"] = pd.to_numeric(
+        df["Infrastructure_Score"], errors="coerce"
+    )
+
+    df["Rank"] = pd.to_numeric(df["Rank"], errors="coerce")
+
+    # Keep one row per district-village combination
+    df = df.dropna(subset=["Infrastructure_Score"])
+    df = df.drop_duplicates(
+        subset=["district_key", "village_key"]
+    )
+
+    # -------------------------------
+    # 5. Merge data with boundaries
+    # -------------------------------
+    merged = gdf.merge(
+        df,
+        on=["district_key", "village_key"],
+        how="left"
+    )
+
+    matched = merged["Infrastructure_Score"].notna().sum()
+    unmatched = len(merged) - matched
+
+    st.success("Maharashtra data loaded successfully!")
+
+    col1, col2, col3 = st.columns(3)
+    col1.metric("Total Boundary Villages", f"{len(gdf):,}")
+    col2.metric("Matched Villages", f"{matched:,}")
+    col3.metric("Unmatched Villages", f"{unmatched:,}")
+
+    # -------------------------------
+    # 6. Accessibility Level
+    # -------------------------------
+    if "Accessibility_Level" not in merged.columns:
+        max_score = merged["Infrastructure_Score"].max()
+
+        if pd.notna(max_score) and max_score > 1:
+            high_limit, medium_limit = 60, 40
+        else:
+            high_limit, medium_limit = 0.60, 0.40
+
+        merged["Accessibility_Level"] = "Unmatched"
+
+        merged.loc[
+            merged["Infrastructure_Score"] >= high_limit,
+            "Accessibility_Level"
+        ] = "High"
+
+        merged.loc[
+            (merged["Infrastructure_Score"] >= medium_limit) &
+            (merged["Infrastructure_Score"] < high_limit),
+            "Accessibility_Level"
+        ] = "Medium"
+
+        merged.loc[
+            merged["Infrastructure_Score"] < medium_limit,
+            "Accessibility_Level"
+        ] = "Low"
+
+    merged["Accessibility_Level"] = (
+        merged["Accessibility_Level"].fillna("Unmatched")
+    )
+
+    # -------------------------------
+    # 7. District selection
+    # -------------------------------
+    districts = sorted(
+        merged["District"].dropna().astype(str).unique()
+    )
+
+    selected_district = st.selectbox(
+        "Select District",
+        ["All Maharashtra"] + districts
+    )
+
+    if selected_district == "All Maharashtra":
+        map_data = merged.copy()
+    else:
+        map_data = merged[
+            merged["District"].astype(str) == selected_district
+        ].copy()
+
+    # -------------------------------
+    # 8. Map
+    # -------------------------------
+    if map_data.empty:
+        st.warning("या District साठी data उपलब्ध नाही.")
+        st.stop()
+
+    if map_data.crs is None:
+        st.error("Boundary CRS उपलब्ध नाही.")
+        st.stop()
+
+    map_data = map_data.to_crs(epsg=4326)
+
+    bounds = map_data.total_bounds
+    center_lat = (bounds[1] + bounds[3]) / 2
+    center_lon = (bounds[0] + bounds[2]) / 2
+
+    m = folium.Map(
+        location=[center_lat, center_lon],
+        zoom_start=7 if selected_district == "All Maharashtra" else 9,
+        tiles="OpenStreetMap"
+    )
+
+    color_dict = {
+        "High": "green",
+        "Medium": "orange",
+        "Low": "red",
+        "Unmatched": "lightgray"
+    }
+
+    def style_function(feature):
+        level = feature["properties"].get(
+            "Accessibility_Level", "Unmatched"
+        )
+
+        return {
+            "fillColor": color_dict.get(level, "lightgray"),
+            "color": "black",
+            "weight": 0.25,
+            "fillOpacity": 0.65
+        }
+
+    # Simplify only for faster map display
+    map_display = map_data.copy()
+    map_display["geometry"] = map_display.geometry.simplify(
+        0.001, preserve_topology=True
+    )
+
+    tooltip_fields = ["District", "Vill_name", "Accessibility_Level"]
+
+    tooltip_aliases = [
+        "District:",
+        "Village:",
+        "Accessibility:"
+    ]
+
+    for column in ["Infrastructure_Score", "Rank"]:
+        if column in map_display.columns:
+            tooltip_fields.append(column)
+            tooltip_aliases.append(column + ":")
+
+    folium.GeoJson(
+        map_display,
+        style_function=style_function,
+        tooltip=folium.GeoJsonTooltip(
+            fields=tooltip_fields,
+            aliases=tooltip_aliases,
+            localize=True
+        ),
+        name="Village Infrastructure"
+    ).add_to(m)
+
+    # Legend
+    legend_html = """
+    <div style="
+        position: fixed;
+        bottom: 30px;
+        left: 30px;
+        z-index: 9999;
+        background: white;
+        padding: 12px;
+        border: 2px solid grey;
+        border-radius: 6px;
+        font-size: 14px;">
+        <b>Infrastructure Accessibility</b><br>
+        <span style="color:green;">●</span> High<br>
+        <span style="color:orange;">●</span> Medium<br>
+        <span style="color:red;">●</span> Low<br>
+        <span style="color:lightgray;">●</span> Unmatched
+    </div>
+    """
+
+    m.get_root().html.add_child(folium.Element(legend_html))
+
+    folium.LayerControl().add_to(m)
+
+    st_folium(
+        m,
+        width=None,
+        height=650,
+        returned_objects=[]
+    )
+
+    # -------------------------------
+    # 9. Village data table
+    # -------------------------------
+    st.subheader("Village-wise Infrastructure Ranking")
+
+    display_columns = [
+        "District",
+        "Vill_name",
+        "Infrastructure_Score",
+        "Rank",
+        "Accessibility_Level"
+    ]
+
+    available_columns = [
+        c for c in display_columns if c in map_data.columns
+    ]
+
+    st.dataframe(
+        map_data[available_columns],
+        use_container_width=True
+    )
+
+except FileNotFoundError as e:
+    st.error(f"File सापडली नाही: {e}")
+
+except Exception as e:
+    st.error(f"Error: {e}")
